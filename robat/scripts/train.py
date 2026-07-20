@@ -1,6 +1,7 @@
 # %%
 import os
 import time
+import inspect
 import logging
 import logging.config
 from datetime import timedelta
@@ -9,8 +10,11 @@ from typing import Tuple, List
 import hydra
 from hydra.utils import instantiate, get_class
 from omegaconf import DictConfig, OmegaConf
+from safetensors.torch import load_file
 
+import torch
 from torch import nn
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from torchinfo import summary
 
@@ -58,6 +62,60 @@ def get_best_model_ckpt(
     return best_model_ckpt
 
 # %%
+def compute_knee_pos_weight(
+        dataset,
+        label_column: str = "knee_label",
+        mask_column: str = "knee_mask",
+    ) -> float:
+    """
+    Compute BCEWithLogitsLoss pos_weight from the knee labels, to counteract
+    the severe class imbalance (knee-window cycles are a small minority of
+    all cycles). `mask_column` entries of True are excluded (censored cells).
+    """
+    labels = dataset[label_column] # (num_samples, ode_prediction_len)
+    mask = dataset[mask_column] # (num_samples, ode_prediction_len), True == excluded
+    valid = ~mask
+    total_pos = (labels[valid] == 1).sum().item()
+    total_neg = valid.sum().item() - total_pos
+    return total_neg / max(total_pos, 1)
+
+# %%
+def build_knee_oversampled_dataloader(
+        dataset,
+        model_class,
+        batch_size: int,
+        label_column: str = "knee_label",
+    ) -> DataLoader:
+    """
+    Build a DataLoader that oversamples chunks containing at least one
+    knee-window-positive cycle, since such chunks are a small minority.
+    Columns are pre-filtered to what `model_class.forward` accepts, mirroring
+    what RoBaTTrainer does internally for a plain Dataset input -- this is
+    necessary here because passing an already-built DataLoader bypasses that
+    filtering (see RoBaTTrainer.__init__).
+    """
+    model_kwargs = set(inspect.signature(model_class.forward).parameters.keys())
+    select_columns = list(model_kwargs & set(dataset.column_names))
+    dataset = dataset.select_columns(select_columns)
+
+    labels = dataset[label_column] # (num_samples, ode_prediction_len)
+    contains_knee = (labels == 1).any(dim=1) # (num_samples, )
+    pos_count = contains_knee.sum().item()
+    neg_count = len(contains_knee) - pos_count
+    weight_pos, weight_neg = 1.0 / max(pos_count, 1), 1.0 / max(neg_count, 1)
+    sample_weights = torch.where(
+        contains_knee,
+        torch.tensor(weight_pos),
+        torch.tensor(weight_neg),
+    )
+    sampler = WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True,
+    )
+    return DataLoader(dataset, batch_size=batch_size, sampler=sampler)
+
+# %%
 @hydra.main(version_base=None, config_path=str(HYDRA_CONFIG_DIRPATH), config_name="default")
 def main(cfg: DictConfig) -> None:
     """
@@ -96,6 +154,21 @@ def main(cfg: DictConfig) -> None:
     logger.info(f"Dataset loaded")
     logger.info(str(ds))
 
+    # knee classifier: compute pos_weight once and build an oversampled train
+    # dataloader, mirroring how the best-model checkpoint is resolved outside
+    # the repeat loop above (same reasoning: do it once, not per repeat)
+    model_class = get_class(cfg.model._target_)
+    train_dataloader = ds["train"]
+    if cfg.model.config.get("use_knee_classifier", False):
+        cfg.model.config.knee_pos_weight = compute_knee_pos_weight(ds["train"])
+        logger.info(f"Computed knee_pos_weight: {cfg.model.config.knee_pos_weight}")
+        train_dataloader = build_knee_oversampled_dataloader(
+            ds["train"],
+            model_class=model_class,
+            batch_size=cfg.training.trainer_args.per_device_train_batch_size,
+        )
+        logger.info("Built knee-oversampled train dataloader")
+
     for i in range(cfg.get("repeat", 1)):
         training_output_dir = os.path.join(hydra_output_dir, f"repeat={i+1}")
 
@@ -108,11 +181,11 @@ def main(cfg: DictConfig) -> None:
             model = instantiate(cfg.model)
         else:
             logger.info(f"Loading model from pretrained path: {pretrained_model_name_or_path}")
-            model_class = get_class(cfg.model._target_)
-            model = model_class.from_pretrained(
-                pretrained_model_name_or_path,
-                config=instantiate(cfg.model.config),
-            )
+            model = model_class(instantiate(cfg.model.config))
+            state_dict = load_file(os.path.join(pretrained_model_name_or_path, "model.safetensors"))
+            missing, unexpected = model.load_state_dict(state_dict, strict=False)
+            logger.info(f"Missing keys when loading pretrained weights: {missing}")
+            logger.info(f"Unexpected keys when loading pretrained weights: {unexpected}")
         logger.info(f"Model loaded")
 
         # set training arguments
@@ -132,7 +205,7 @@ def main(cfg: DictConfig) -> None:
             model=model,
             optimizer=optimizer,
             lr_scheduler=lr_scheduler,
-            train_dataloader=ds["train"],
+            train_dataloader=train_dataloader,
             eval_dataloader=ds["validation"],
             compute_metrics=compute_metrics,
             callbacks=callbacks,

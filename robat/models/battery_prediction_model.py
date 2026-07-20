@@ -52,6 +52,7 @@ class RoBaTOutput(ModelOutput):
     multi_time_attn_weights: Optional[List[torch.FloatTensor]] = None
     time_level_rotary_attn_weights: Optional[List[torch.FloatTensor]] = None
     cycle_level_rotary_attn_weights: Optional[List[torch.FloatTensor]] = None
+    knee_logit: Optional[torch.FloatTensor] = None
 
 # %%
 class RoBaTConfig(PretrainedConfig):
@@ -85,6 +86,17 @@ class RoBaTConfig(PretrainedConfig):
             - initializer range
         output_attentions: bool
             - whether to output attention weights
+        use_knee_classifier: bool
+            - whether RoBaTForTrajectoryPrediction attaches a knee-point
+              early-warning classifier on top of the (detached) ODE trajectory
+              hidden state
+        knee_pos_weight: Optional[float]
+            - pos_weight for the knee classifier's BCEWithLogitsLoss, to
+              counteract class imbalance (knee-window cycles are a small
+              minority). None means unweighted (pos_weight=1).
+        knee_loss_weight: float
+            - multiplier applied to the knee BCE loss before adding it to the
+              trajectory MSE loss
     """
     model_type = "rotary_transformer_battery_prediction"
 
@@ -108,6 +120,9 @@ class RoBaTConfig(PretrainedConfig):
             initializer_range: float=0.02,
             output_attentions: bool=False,
             padding_value: int=-100,
+            use_knee_classifier: bool=False,
+            knee_pos_weight: Optional[float]=None,
+            knee_loss_weight: float=1.0,
             **kwargs,
         ):
         super().__init__(**kwargs)
@@ -129,6 +144,9 @@ class RoBaTConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.output_attentions = output_attentions
         self.padding_value = padding_value
+        self.use_knee_classifier = use_knee_classifier
+        self.knee_pos_weight = knee_pos_weight
+        self.knee_loss_weight = knee_loss_weight
 
 # %%
 class RoBaTPreTrainedModel(PreTrainedModel):
@@ -506,6 +524,8 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             dtype=getattr(torch, config.ode_step_dtype),
         )
         self.trajectory_regressor = nn.Linear(config.embedding_dim, 1)
+        if config.use_knee_classifier:
+            self.knee_classifier = nn.Linear(config.embedding_dim, 1)
         self.post_init()
 
     def forward(
@@ -518,6 +538,8 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             mask: Optional[torch.Tensor]=None,
             label_discharge_capacity: Optional[torch.Tensor]=None,
             label_state_of_health: Optional[torch.Tensor]=None,
+            knee_label: Optional[torch.Tensor]=None,
+            knee_mask: Optional[torch.Tensor]=None,
             output_attentions: Optional[bool]=None,
         ) -> RoBaTOutput:
         output = self.model(
@@ -536,6 +558,27 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             x0=x0,
             t=self.ode_step.to(x0.device)
         ) # (ode_prediction_len, batch_size, embedding_dim)
+
+        knee_logit = None
+        knee_loss = None
+        if self.config.use_knee_classifier:
+            # detached-probe: classifier reads the trajectory hidden state but
+            # never backprops into the ODE/backbone, so it can't disturb the
+            # already-tuned trajectory regression accuracy.
+            knee_logit = self.knee_classifier(x.detach()) # (ode_prediction_len, batch_size, 1)
+            knee_logit = knee_logit.squeeze(-1).permute(1, 0) # (batch_size, ode_prediction_len)
+            if knee_label is not None and knee_mask is not None:
+                valid = ~knee_mask
+                pos_weight = (
+                    torch.tensor(self.config.knee_pos_weight, device=knee_logit.device)
+                    if self.config.knee_pos_weight is not None else None
+                )
+                knee_loss = F.binary_cross_entropy_with_logits(
+                    knee_logit[valid],
+                    knee_label[valid].float(),
+                    pos_weight=pos_weight,
+                )
+
         x = x.permute(1, 0, 2)
         # (batch_size, ode_prediction_len, embedding_dim)
 
@@ -555,6 +598,11 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
                 label_state_of_health=label_state_of_health,
                 mask=label_mask
             )
+        if knee_loss is not None:
+            loss = (
+                loss + self.config.knee_loss_weight * knee_loss
+                if loss is not None else self.config.knee_loss_weight * knee_loss
+            )
 
         return RoBaTOutput(
             loss=loss,
@@ -565,5 +613,6 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             multi_time_attn_weights=output.multi_time_attn_weights,
             time_level_rotary_attn_weights=output.time_level_rotary_attn_weights,
             cycle_level_rotary_attn_weights=output.cycle_level_rotary_attn_weights,
+            knee_logit=knee_logit,
         )
 # %%

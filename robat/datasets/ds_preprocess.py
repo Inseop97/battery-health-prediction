@@ -5,6 +5,7 @@ from logging import getLogger
 
 import numpy
 from scipy.interpolate import interp1d
+from scipy.optimize import curve_fit
 
 from datasets import (
     DatasetDict,
@@ -132,6 +133,93 @@ def interpolate_discharge_capacity_per_cycle(
     return ret
 
 # %%
+def _bacon_watts(
+        n: numpy.ndarray,
+        q1: float,
+        k1: float,
+        k2: float,
+        n1: float,
+        gamma: float,
+    ) -> numpy.ndarray:
+    """
+    Bacon-Watts bilinear model: two linear segments joined smoothly at
+    the breakpoint `n1` (the knee cycle). `gamma` controls how sharp the
+    transition is; smaller gamma approximates a hard breakpoint.
+    """
+    return q1 + k1 * (n - n1) + k2 * (n - n1) * numpy.tanh((n - n1) / gamma)
+
+def fit_knee_point(
+        cell_cycle_idx: numpy.ndarray,
+        cell_dq: numpy.ndarray,
+        min_margin_fraction: float = 0.05,
+        r2_improvement_threshold: float = 0.02,
+    ) -> Dict[str, float]:
+    """
+    Fit the Bacon-Watts bilinear model to a single cell's raw (variable-length)
+    discharge_capacity-vs-cycle curve to estimate the knee cycle (onset of
+    accelerated fade). A cell is considered `knee_confirmed=False` (censored)
+    when the fit fails to converge, the estimated knee falls at/near the
+    boundary of the observed cycle range (i.e. not actually observed), or the
+    bilinear fit isn't meaningfully better than a single straight line.
+    """
+    n_min, n_max = cell_cycle_idx.min(), cell_cycle_idx.max()
+    gamma = max((n_max - n_min) * 0.01, 1.0)
+    n1_init = (n_min + n_max) / 2
+    p0 = [cell_dq[0], 0.0, 0.0, n1_init]
+    try:
+        popt, _ = curve_fit(
+            lambda n, q1, k1, k2, n1: _bacon_watts(n, q1, k1, k2, n1, gamma=gamma),
+            cell_cycle_idx, cell_dq, p0=p0, maxfev=10000,
+        )
+    except RuntimeError:
+        return {"knee_cycle": float("nan"), "knee_confirmed": False}
+    q1, k1, k2, n1 = popt
+
+    margin = (n_max - n_min) * min_margin_fraction
+    if not (n_min + margin <= n1 <= n_max - margin):
+        # estimated knee sits at/beyond the observed range -> not actually observed
+        return {"knee_cycle": float("nan"), "knee_confirmed": False}
+
+    linear_fit = numpy.polyfit(cell_cycle_idx, cell_dq, deg=1)
+    linear_pred = numpy.polyval(linear_fit, cell_cycle_idx)
+    bilinear_pred = _bacon_watts(cell_cycle_idx, q1, k1, k2, n1, gamma=gamma)
+
+    ss_tot = numpy.sum((cell_dq - cell_dq.mean()) ** 2)
+    r2_linear = 1 - numpy.sum((cell_dq - linear_pred) ** 2) / ss_tot
+    r2_bilinear = 1 - numpy.sum((cell_dq - bilinear_pred) ** 2) / ss_tot
+
+    if (r2_bilinear - r2_linear) < r2_improvement_threshold:
+        # no meaningful two-phase pattern observed yet
+        return {"knee_cycle": float("nan"), "knee_confirmed": False}
+
+    return {"knee_cycle": float(n1), "knee_confirmed": True}
+
+def fit_knee_point_batch(
+        batch: Dict[str, List],
+        min_margin_fraction: float = 0.05,
+        r2_improvement_threshold: float = 0.02,
+    ) -> Dict[str, List]:
+    """
+    Batched wrapper around `fit_knee_point`, run once per cell on the raw
+    (pre-chunking) discharge_capacity-vs-cycle curve.
+    """
+    batch_cycle_idx = batch["cycle_idx"] # (cell_idx, cycle_len)
+    batch_discharge_capacity_per_cycle = batch["discharge_capacity_per_cycle"] # (cell_idx, cycle_len)
+
+    ret: Dict[str, List] = defaultdict(list)
+    for cell_cycle_idx, cell_dq in zip(batch_cycle_idx, batch_discharge_capacity_per_cycle):
+        cell_cycle_idx = numpy.array(cell_cycle_idx, dtype=numpy.float32)
+        cell_dq = numpy.array(cell_dq, dtype=numpy.float32)
+        knee = fit_knee_point(
+            cell_cycle_idx, cell_dq,
+            min_margin_fraction=min_margin_fraction,
+            r2_improvement_threshold=r2_improvement_threshold,
+        )
+        ret["knee_cycle"].append(knee["knee_cycle"])
+        ret["knee_confirmed"].append(knee["knee_confirmed"])
+    return dict(ret)
+
+# %%
 def random_time_sampling(
         batch: Dict[str, List],
         random_time_len: int=128,
@@ -148,6 +236,13 @@ def random_time_sampling(
     batch_time = batch["time"] # (cell_idx, cycle_len, time_len)
     batch_voltage_per_time = batch["voltage_per_time"] # (cell_idx, cycle_len, time_len)
     batch_current_per_time = batch["current_per_time"] # (cell_idx, cycle_len, time_len)
+    # knee_cycle/knee_confirmed only exist when fit_knee_point_batch has run upstream
+    # (ds_preprocess_for_train's trajectory_prediction path); pass them through
+    # unchanged when present, and leave the output untouched when absent (e.g.
+    # ds_preprocess_for_eval, which doesn't fit knee points).
+    has_knee_fields = "knee_cycle" in batch
+    batch_knee_cycle = batch.get("knee_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
+    batch_knee_confirmed = batch.get("knee_confirmed", [False] * len(batch_ref)) # (cell_idx, )
 
     ret = defaultdict(list)
     for _ in range(sampling_count):
@@ -159,6 +254,8 @@ def random_time_sampling(
             batch_time,
             batch_voltage_per_time,
             batch_current_per_time,
+            batch_knee_cycle,
+            batch_knee_confirmed,
         )
         for cell_iter in cell_iterator:
             (
@@ -169,10 +266,12 @@ def random_time_sampling(
                 cell_time,
                 cell_voltage,
                 cell_current,
+                cell_knee_cycle,
+                cell_knee_confirmed,
             ) = cell_iter
 
             time_len_per_cycle = numpy.array([
-                len(time_t) for time_t in cell_iter[-3]
+                len(time_t) for time_t in cell_time
             ])
             cell_should_skip = (
                 (time_len_per_cycle < 2 * random_time_len).sum()
@@ -224,6 +323,9 @@ def random_time_sampling(
             ret["time"].append(time)
             ret["voltage_per_time"].append(voltage_per_time)
             ret["current_per_time"].append(current_per_time)
+            if has_knee_fields:
+                ret["knee_cycle"].append(cell_knee_cycle)
+                ret["knee_confirmed"].append(cell_knee_confirmed)
 
     assert len(ret["cycle_idx"]) == sampling_count * len(batch_cycle_idx), f"len(ret['cycle_idx']) {len(ret['cycle_idx'])} != sampling_count {sampling_count} * cell_len {len(batch_cycle_idx)}"
 
@@ -237,9 +339,17 @@ def split_cycle(
         padding_side: Literal["left", "right"]="left",
         for_trajectory_pred: Optional[bool]=False,
         trajectory_pred_len: int=128,
+        knee_window_alpha: float=0.15,
     ):
     """
     Split the cycle data into chunks of length `split_cycle_len`.
+
+    When `for_trajectory_pred` is True, each chunk also gets a per-future-cycle
+    binary "knee within window" label (`knee_label`) and a mask (`knee_mask`,
+    True == exclude from the knee loss) derived from the cell's Bacon-Watts
+    `knee_cycle`/`knee_confirmed` fields. The window size is
+    `knee_window_alpha * (that cell's total observed cycle life)`, so it scales
+    with each cell's own lifespan instead of a fixed cycle count.
     """
     batch_ref = batch["ref"] # (cell_idx, )
     batch_cell_id = batch["cell_id"] # (cell_idx)
@@ -248,6 +358,12 @@ def split_cycle(
     batch_time = batch["time"] # (cell_idx, cycle_len, time_len)
     batch_voltage_per_time = batch["voltage_per_time"] # (cell_idx, cycle_len, time_len)
     batch_current_per_time = batch["current_per_time"] # (cell_idx, cycle_len, time_len)
+    # see random_time_sampling for why these default to "unconfirmed" placeholders;
+    # has_knee_fields also gates whether knee_label/knee_mask are emitted below, so
+    # callers that never fit knee points (e.g. ds_preprocess_for_eval) are unaffected.
+    has_knee_fields = "knee_cycle" in batch
+    batch_knee_cycle = batch.get("knee_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
+    batch_knee_confirmed = batch.get("knee_confirmed", [False] * len(batch_ref)) # (cell_idx, )
 
     ret = defaultdict(list)
     cell_iterator = zip(
@@ -258,6 +374,8 @@ def split_cycle(
         batch_time,
         batch_voltage_per_time,
         batch_current_per_time,
+        batch_knee_cycle,
+        batch_knee_confirmed,
     )
     for cell_iter in cell_iterator:
         (
@@ -268,6 +386,8 @@ def split_cycle(
             cell_time,
             cell_voltage,
             cell_current,
+            cell_knee_cycle,
+            cell_knee_confirmed,
         ) = cell_iter
 
         cell_cycle_idx = numpy.array(cell_cycle_idx, dtype=numpy.float32) # (cycle_len, )
@@ -275,6 +395,7 @@ def split_cycle(
         cell_time = numpy.array(cell_time, dtype=numpy.float32) # (cycle_len, time_len)
         cell_voltage = numpy.array(cell_voltage, dtype=numpy.float32) # (cycle_len, time_len)
         cell_current = numpy.array(cell_current, dtype=numpy.float32) # (cycle_len, time_len)
+        cell_total_cycle_life = cell_cycle_idx[-1]
 
         time_len = cell_time.shape[1]
         last_chunk_pos = (
@@ -360,6 +481,23 @@ def split_cycle(
                 chunk_label_soh = cell_dq[
                     trajectory_prediction_idx
                 ] / cell_dq[chunk_idx[0]]
+                # actual absolute cycle number for each predicted/label position,
+                # needed for post-hoc EOL crossing detection (see evaluate.py)
+                chunk_label_cycle_idx = cell_cycle_idx[trajectory_prediction_idx]
+
+                if has_knee_fields and cell_knee_confirmed:
+                    knee_window = knee_window_alpha * cell_total_cycle_life
+                    future_cycle_idx = chunk_label_cycle_idx
+                    time_to_knee = cell_knee_cycle - future_cycle_idx
+                    chunk_knee_label = (
+                        (time_to_knee >= 0) & (time_to_knee <= knee_window)
+                    ).astype(numpy.float32)
+                    chunk_knee_mask = numpy.zeros((trajectory_pred_len, ), dtype=numpy.bool_)
+                else:
+                    # knee not confirmed for this cell (censored), or knee fitting
+                    # wasn't run upstream at all -> exclude from knee loss entirely
+                    chunk_knee_label = numpy.zeros((trajectory_pred_len, ), dtype=numpy.float32)
+                    chunk_knee_mask = numpy.ones((trajectory_pred_len, ), dtype=numpy.bool_)
 
             ret["ref"].append(cell_ref)
             ret["cell_id"].append(cell_id)
@@ -372,8 +510,13 @@ def split_cycle(
             ret["time"].append(chunk_time)
             ret["voltage_per_time"].append(chunk_voltage)
             ret["current_per_time"].append(chunk_current)
+            if for_trajectory_pred:
+                ret["label_cycle_idx"].append(chunk_label_cycle_idx)
+            if for_trajectory_pred and has_knee_fields:
+                ret["knee_label"].append(chunk_knee_label)
+                ret["knee_mask"].append(chunk_knee_mask)
     if len(ret) == 0:
-        return {
+        empty_ret = {
             "ref": [],
             "cell_id": [],
             "mask": [],
@@ -386,6 +529,11 @@ def split_cycle(
             "voltage_per_time": [],
             "current_per_time": []
         }
+        if for_trajectory_pred:
+            empty_ret.update({"label_cycle_idx": []})
+        if for_trajectory_pred and has_knee_fields:
+            empty_ret.update({"knee_label": [], "knee_mask": []})
+        return empty_ret
     else:
         return dict(ret)
 
@@ -402,6 +550,7 @@ def ds_preprocess_for_train(
         padding_side: Literal["left", "right"] = "left",
         trajectory_pred_len: Optional[int] = None,
         refs_to_remove: Optional[List[str]] = None,
+        knee_window_alpha: float = 0.15,
     ) -> DatasetDict:
     logger = getLogger(__name__ + ".ds_preprocess_for_train")
     ds = load_dataset(ds_name)
@@ -430,6 +579,16 @@ def ds_preprocess_for_train(
             desc="Interpolate cycle",
         )
         logger.info(f"Interpolated discharge capacity per cycle with threshold {interpolate_soh_threshold}")
+
+    # fit knee point (Bacon-Watts) per cell, on the raw (un-chunked) capacity curve
+    if model_purpose == "trajectory_prediction":
+        ds = ds.map(
+            fit_knee_point_batch,
+            batched=True,
+            batch_size=8,
+            desc="Fit knee point (Bacon-Watts)",
+        )
+        logger.info("Fit knee point (Bacon-Watts) per cell")
 
     # random time sampling
     for key in ds.keys():
@@ -467,6 +626,11 @@ def ds_preprocess_for_train(
         "voltage_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
         "current_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
     })
+    if model_purpose == "trajectory_prediction":
+        features.update({
+            "knee_cycle": Value(dtype="float32"),
+            "knee_confirmed": Value(dtype="bool"),
+        })
     ds = ds.cast(features)
 
     # split cycle
@@ -480,6 +644,7 @@ def ds_preprocess_for_train(
         split_cycle_kwargs.update({
             "for_trajectory_pred": True,
             "trajectory_pred_len": trajectory_pred_len,
+            "knee_window_alpha": knee_window_alpha,
         })
     ds = ds.map(
         split_cycle,
@@ -508,6 +673,12 @@ def ds_preprocess_for_train(
         "label_discharge_capacity_per_cycle": Sequence(Value(dtype="float32")),
         "label_state_of_health_per_cycle": Sequence(Value(dtype="float32")),
     })
+    if model_purpose == "trajectory_prediction":
+        features.update({
+            "label_cycle_idx": Sequence(Value(dtype="float32")),
+            "knee_label": Sequence(Value(dtype="float32")),
+            "knee_mask": Sequence(Value(dtype="bool")),
+        })
     ds = ds.cast(features)
     ds = ds.rename_columns(RENAME_COLUMN_DICT)
     ds.set_format("torch")
@@ -644,6 +815,10 @@ def ds_preprocess_for_eval(
         "label_discharge_capacity_per_cycle": Sequence(Value(dtype="float32")),
         "label_state_of_health_per_cycle": Sequence(Value(dtype="float32")),
     })
+    if model_purpose == "trajectory_prediction":
+        features.update({
+            "label_cycle_idx": Sequence(Value(dtype="float32")),
+        })
     ds = ds.cast(features)
     ds = ds.rename_columns(RENAME_COLUMN_DICT)
 

@@ -30,3 +30,8 @@ initializer_range: 0.02
 output_attentions: false
 padding_value: -100
 padding_side: "left"
+
+# knee-point early-warning classifier (trajectory_prediction only)
+use_knee_classifier: false
+knee_pos_weight: null
+knee_loss_weight: 1.0

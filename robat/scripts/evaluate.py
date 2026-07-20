@@ -12,6 +12,7 @@ from typing import (
     Literal,
     List,
     Dict,
+    Optional,
     get_args,
 )
 
@@ -54,6 +55,34 @@ def get_eval_ds_kwargs(
         "trajectory_pred_len": model_config["ode_prediction_len"],
     }
 
+# %%
+def find_eol_crossing_cycle(
+        cycle_idx: numpy.ndarray,
+        pred_soh: numpy.ndarray,
+        eol_threshold: float = 0.8,
+    ) -> Optional[float]:
+    """
+    Post-hoc EOL detection for a trajectory_prediction model: no training or
+    learned parameters are needed here, since EOL is defined as the point
+    where SOH crosses `eol_threshold` (default 80% capacity retention) --
+    thresholding the model's own already-forecasted SOH trajectory is enough.
+
+    Args:
+        cycle_idx: absolute cycle number for each predicted point, shape (n, )
+        pred_soh: model-predicted SOH for each of those cycles, shape (n, )
+        eol_threshold: SOH level that defines EOL (default 0.8 == 80% fade)
+
+    Returns:
+        The first cycle at which the forecast crosses at/below
+        `eol_threshold`, or None if the forecast never crosses it.
+    """
+    order = numpy.argsort(cycle_idx)
+    cycle_idx, pred_soh = cycle_idx[order], pred_soh[order]
+    below_threshold = numpy.where(pred_soh <= eol_threshold)[0]
+    if len(below_threshold) == 0:
+        return None
+    return float(cycle_idx[below_threshold[0]])
+
 def evaluate(
         eval_root_dir: Path,
         ds_name: str="Inseop97/battery-health-prediction",
@@ -77,6 +106,7 @@ def evaluate(
 
     from datasets import DatasetDict
     from omegaconf import OmegaConf
+    from safetensors.torch import load_file
 
     from robat import models
     from robat.models import RoBaTConfig
@@ -150,10 +180,12 @@ def evaluate(
             logger.info(f"Metrics already exist for {model_dir}, skipping evaluation.")
         else:
             ds = every_eval_ds[eval_key]
-            model = getattr(models, architecture).from_pretrained(
-                model_ckpt,
-                config=RoBaTConfig(**config),
-            )
+            model_class = getattr(models, architecture)
+            model = model_class(RoBaTConfig(**config))
+            state_dict = load_file(model_ckpt / "model.safetensors")
+            missing, unexpected = model.load_state_dict(state_dict, strict=False)
+            logger.info(f"Missing keys when loading pretrained weights: {missing}")
+            logger.info(f"Unexpected keys when loading pretrained weights: {unexpected}")
             model = accelerator.prepare(model)
             model.eval()
             logger.info(f"Loaded model on CPU from {model_ckpt}")
@@ -210,6 +242,20 @@ def evaluate(
                 overall_label_and_pred[ref]["cell_id"].append(cell_id)
                 overall_label_and_pred[ref]["pred_discharge_capacity"].append(pred_discharge_capacity)
                 overall_label_and_pred[ref]["label_discharge_capacity"].append(label_discharge_capacity)
+                if hydra_config.model.model_purpose == "trajectory_prediction":
+                    # post-hoc EOL detection: no training needed, just threshold
+                    # the model's own already-forecasted SOH trajectory at 80%
+                    label_cycle_idx = (
+                        data[:]["label_cycle_idx"]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    ).reshape(-1, )
+                    pred_eol_cycle = find_eol_crossing_cycle(
+                        cycle_idx=label_cycle_idx,
+                        pred_soh=pred_soh,
+                    )
+                    overall_label_and_pred[ref]["pred_eol_cycle"].append(pred_eol_cycle)
                 overall_label_and_pred[ref]["pred_state_of_health"].append(pred_soh)
                 overall_label_and_pred[ref]["label_state_of_health"].append(label_soh)
                 progress_bar.update(1)
