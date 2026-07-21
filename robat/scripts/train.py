@@ -72,8 +72,10 @@ def compute_knee_pos_weight(
     the severe class imbalance (knee-window cycles are a small minority of
     all cycles). `mask_column` entries of True are excluded (censored cells).
     """
-    labels = dataset[label_column] # (num_samples, ode_prediction_len)
-    mask = dataset[mask_column] # (num_samples, ode_prediction_len), True == excluded
+    # dataset[column] returns a lazy `Column` object on recent `datasets`
+    # versions; dataset[:][column] forces materialization into a real tensor.
+    labels = dataset[:][label_column] # (num_samples, ode_prediction_len)
+    mask = dataset[:][mask_column] # (num_samples, ode_prediction_len), True == excluded
     valid = ~mask
     total_pos = (labels[valid] == 1).sum().item()
     total_neg = valid.sum().item() - total_pos
@@ -98,7 +100,7 @@ def build_knee_oversampled_dataloader(
     select_columns = list(model_kwargs & set(dataset.column_names))
     dataset = dataset.select_columns(select_columns)
 
-    labels = dataset[label_column] # (num_samples, ode_prediction_len)
+    labels = dataset[:][label_column] # (num_samples, ode_prediction_len)
     contains_knee = (labels == 1).any(dim=1) # (num_samples, )
     pos_count = contains_knee.sum().item()
     neg_count = len(contains_knee) - pos_count

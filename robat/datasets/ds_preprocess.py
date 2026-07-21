@@ -551,6 +551,7 @@ def ds_preprocess_for_train(
         trajectory_pred_len: Optional[int] = None,
         refs_to_remove: Optional[List[str]] = None,
         knee_window_alpha: float = 0.15,
+        use_knee_classifier: bool = False,
     ) -> DatasetDict:
     logger = getLogger(__name__ + ".ds_preprocess_for_train")
     ds = load_dataset(ds_name)
@@ -581,7 +582,10 @@ def ds_preprocess_for_train(
         logger.info(f"Interpolated discharge capacity per cycle with threshold {interpolate_soh_threshold}")
 
     # fit knee point (Bacon-Watts) per cell, on the raw (un-chunked) capacity curve
-    if model_purpose == "trajectory_prediction":
+    # (only when actually needed -- this is a relatively expensive per-cell
+    # curve_fit call, and inserting it mid-pipeline invalidates the datasets
+    # cache for every step downstream of it)
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
         ds = ds.map(
             fit_knee_point_batch,
             batched=True,
@@ -626,7 +630,7 @@ def ds_preprocess_for_train(
         "voltage_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
         "current_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
     })
-    if model_purpose == "trajectory_prediction":
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
         features.update({
             "knee_cycle": Value(dtype="float32"),
             "knee_confirmed": Value(dtype="bool"),
@@ -644,6 +648,9 @@ def ds_preprocess_for_train(
         split_cycle_kwargs.update({
             "for_trajectory_pred": True,
             "trajectory_pred_len": trajectory_pred_len,
+        })
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        split_cycle_kwargs.update({
             "knee_window_alpha": knee_window_alpha,
         })
     ds = ds.map(
@@ -676,6 +683,9 @@ def ds_preprocess_for_train(
     if model_purpose == "trajectory_prediction":
         features.update({
             "label_cycle_idx": Sequence(Value(dtype="float32")),
+        })
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        features.update({
             "knee_label": Sequence(Value(dtype="float32")),
             "knee_mask": Sequence(Value(dtype="bool")),
         })
