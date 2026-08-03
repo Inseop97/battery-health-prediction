@@ -53,6 +53,7 @@ class RoBaTOutput(ModelOutput):
     time_level_rotary_attn_weights: Optional[List[torch.FloatTensor]] = None
     cycle_level_rotary_attn_weights: Optional[List[torch.FloatTensor]] = None
     knee_logit: Optional[torch.FloatTensor] = None
+    event_pred: Optional[torch.FloatTensor] = None
 
 # %%
 class RoBaTConfig(PretrainedConfig):
@@ -97,6 +98,17 @@ class RoBaTConfig(PretrainedConfig):
         knee_loss_weight: float
             - multiplier applied to the knee BCE loss before adding it to the
               trajectory MSE loss
+        use_event_head: bool
+            - whether RoBaTForTrajectoryPrediction attaches a scalar
+              "cycles-to-critical-event" regression head directly on top of
+              h_last (the last valid pre-ODE hidden state, x0). This is
+              variant A of the h_last-scalar / ODE-pooled-scalar /
+              ODE-dense-128 ablation: it deliberately bypasses the ODE
+              trajectory, to test whether event timing is already predictable
+              from the current degradation-state representation alone.
+        event_loss_weight: float
+            - multiplier applied to the event regression loss before adding
+              it to the trajectory MSE loss
     """
     model_type = "rotary_transformer_battery_prediction"
 
@@ -123,6 +135,8 @@ class RoBaTConfig(PretrainedConfig):
             use_knee_classifier: bool=False,
             knee_pos_weight: Optional[float]=None,
             knee_loss_weight: float=1.0,
+            use_event_head: bool=False,
+            event_loss_weight: float=1.0,
             **kwargs,
         ):
         super().__init__(**kwargs)
@@ -147,6 +161,8 @@ class RoBaTConfig(PretrainedConfig):
         self.use_knee_classifier = use_knee_classifier
         self.knee_pos_weight = knee_pos_weight
         self.knee_loss_weight = knee_loss_weight
+        self.use_event_head = use_event_head
+        self.event_loss_weight = event_loss_weight
 
 # %%
 class RoBaTPreTrainedModel(PreTrainedModel):
@@ -526,6 +542,8 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
         self.trajectory_regressor = nn.Linear(config.embedding_dim, 1)
         if config.use_knee_classifier:
             self.knee_classifier = nn.Linear(config.embedding_dim, 1)
+        if config.use_event_head:
+            self.event_regressor = nn.Linear(config.embedding_dim, 1)
         self.post_init()
 
     def forward(
@@ -540,6 +558,8 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             label_state_of_health: Optional[torch.Tensor]=None,
             knee_label: Optional[torch.Tensor]=None,
             knee_mask: Optional[torch.Tensor]=None,
+            event_distance: Optional[torch.Tensor]=None,
+            event_mask: Optional[torch.Tensor]=None,
             output_attentions: Optional[bool]=None,
         ) -> RoBaTOutput:
         output = self.model(
@@ -554,6 +574,28 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             output_attentions=output_attentions
         )
         x0 = output.last_hidden_state[:, -1, :] # (batch_size, embedding_dim)
+
+        event_pred = None
+        event_loss = None
+        if self.config.use_event_head:
+            # variant A of the h_last-scalar / ODE-pooled-scalar / ODE-dense-128
+            # ablation: reads x0 directly, bypassing the ODE entirely (not
+            # detached -- this is joint multi-task fine-tuning of the shared
+            # encoder, not a frozen probe like knee_classifier). Tests whether
+            # cycles-to-critical-event is already predictable from the current
+            # degradation-state representation alone, without unrolling future
+            # ODE dynamics.
+            event_pred = self.event_regressor(x0).squeeze(-1) # (batch_size,)
+            if event_distance is not None and event_mask is not None:
+                valid = ~event_mask
+                if valid.any():
+                    event_loss = F.smooth_l1_loss(
+                        event_pred[valid],
+                        event_distance[valid].float(),
+                    )
+                else:
+                    event_loss = torch.zeros((), device=event_pred.device, dtype=event_pred.dtype)
+
         x = self.ode_integral(
             x0=x0,
             t=self.ode_step.to(x0.device)
@@ -603,6 +645,11 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
                 loss + self.config.knee_loss_weight * knee_loss
                 if loss is not None else self.config.knee_loss_weight * knee_loss
             )
+        if event_loss is not None:
+            loss = (
+                loss + self.config.event_loss_weight * event_loss
+                if loss is not None else self.config.event_loss_weight * event_loss
+            )
 
         return RoBaTOutput(
             loss=loss,
@@ -614,5 +661,6 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             time_level_rotary_attn_weights=output.time_level_rotary_attn_weights,
             cycle_level_rotary_attn_weights=output.cycle_level_rotary_attn_weights,
             knee_logit=knee_logit,
+            event_pred=event_pred,
         )
 # %%

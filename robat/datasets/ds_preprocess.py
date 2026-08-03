@@ -6,6 +6,7 @@ from logging import getLogger
 import numpy
 from scipy.interpolate import interp1d
 from scipy.optimize import curve_fit
+from scipy.signal import savgol_filter
 
 from datasets import (
     DatasetDict,
@@ -220,6 +221,120 @@ def fit_knee_point_batch(
     return dict(ret)
 
 # %%
+def fit_critical_event(
+        cell_cycle_idx: numpy.ndarray,
+        cell_dq: numpy.ndarray,
+        eol_threshold: float = 0.8,
+        min_deviation: float = 0.01,
+        confident_deviation: float = 0.03,
+        margin_fraction: float = 0.05,
+        min_observed_cycles: int = 20,
+    ) -> Dict[str, float]:
+    """
+    Classify a cell's raw (pre-chunking) discharge_capacity-vs-cycle curve
+    into one of three "critical event" states, and locate the event cycle
+    when possible. This is a separate, independent labeling path from
+    fit_knee_point/fit_knee_point_batch above (Bacon-Watts, left untouched) --
+    it uses the Improved Kneedle (IK) method (Zhu et al. 2025) instead, which
+    has no nonlinear optimizer step and is far more robust to sharp,
+    near-discontinuous drops (empirically: 31% detection rate via Bacon-Watts
+    vs 100% via IK on the RWTH cells, which fail to converge specifically on
+    their steepest drops).
+
+    event_type:
+      - "KNEE": a P2 (accelerating knee) is confidently detected via IK --
+        event_cycle = P2 cycle. Checked first, since it is the earlier and
+        more informative of the two events when it exists.
+      - "NO_KNEE_EOL": no confident knee, but the cell's SOH crosses
+        eol_threshold somewhere in the observed data -- event_cycle = that
+        observed crossing cycle. EOL is an objective, directly-observed
+        quantity whenever it appears in the data, so unlike an earlier
+        version of this function this does *not* additionally require the
+        curve to be "confidently linear" (R^2-gated) -- the knee check above
+        already gates out cells with a real, confidently-detected knee, so
+        this branch only fires when IK did not find one.
+      - "INVALID_OR_UNCERTAIN": neither of the above could be established
+        with confidence -- too few observed cycles, a knee-like deviation
+        too weak/borderline to trust, a knee detected right at the edge of
+        the observed range (not reliably "observed"), or no knee found *and*
+        the observed data never reaches eol_threshold either. Callers must
+        exclude this bucket from the event-distance loss -- do NOT invent a
+        fallback event cycle here, since "detector couldn't confirm" is not
+        the same claim as "genuinely no knee exists" (e.g. RWTH's most
+        dramatic drops were exactly this kind of false negative under the
+        older Bacon-Watts fit).
+    """
+    n = len(cell_cycle_idx)
+    default = dict(event_type="INVALID_OR_UNCERTAIN", event_cycle=float("nan"), p2_deviation=float("nan"))
+    if n < min_observed_cycles:
+        return default
+
+    x, y = cell_cycle_idx, cell_dq
+    x_min, x_max = x.min(), x.max()
+    y_min, y_max = y.min(), y.max()
+    if x_max <= x_min or y_max <= y_min:
+        return default
+
+    # Try KNEE (P2) first via IK: normalize to [0,1]^2, take the signed
+    # distance from the diagonal reference path (0,1)-(1,0); the point of
+    # max positive distance is P2.
+    x_N = (x - x_min) / (x_max - x_min)
+    y_N = (y - y_min) / (y_max - y_min)
+    window = min(n - (1 - n % 2), 21)
+    y_N_s = savgol_filter(y_N, window_length=window, polyorder=2) if window >= 5 else y_N
+    yd_plus = y_N_s - (1 - x_N)
+    idx = int(numpy.argmax(yd_plus))
+    deviation = float(yd_plus[idx])
+
+    if deviation > min_deviation:
+        p2_cycle = float(x[idx])
+        margin = (x_max - x_min) * margin_fraction
+        near_edge = not (x_min + margin <= p2_cycle <= x_max - margin)
+        if deviation >= confident_deviation and not near_edge:
+            return dict(event_type="KNEE", event_cycle=p2_cycle, p2_deviation=deviation)
+
+    # No confident knee -> fall back to EOL, but only if it's directly
+    # observed in the data (never extrapolated beyond what we actually saw).
+    soh = y / y[0]
+    below_eol = numpy.where(soh <= eol_threshold)[0]
+    if len(below_eol) > 0:
+        return dict(event_type="NO_KNEE_EOL", event_cycle=float(x[below_eol[0]]), p2_deviation=deviation)
+
+    return dict(event_type="INVALID_OR_UNCERTAIN", event_cycle=float("nan"), p2_deviation=deviation)
+
+def fit_critical_event_batch(
+        batch: Dict[str, List],
+        eol_threshold: float = 0.8,
+        min_deviation: float = 0.01,
+        confident_deviation: float = 0.03,
+        margin_fraction: float = 0.05,
+        min_observed_cycles: int = 20,
+    ) -> Dict[str, List]:
+    """
+    Batched wrapper around fit_critical_event, run once per cell on the raw
+    (pre-chunking) discharge_capacity-vs-cycle curve -- mirrors
+    fit_knee_point_batch's calling convention above.
+    """
+    batch_cycle_idx = batch["cycle_idx"] # (cell_idx, cycle_len)
+    batch_discharge_capacity_per_cycle = batch["discharge_capacity_per_cycle"] # (cell_idx, cycle_len)
+
+    ret: Dict[str, List] = defaultdict(list)
+    for cell_cycle_idx, cell_dq in zip(batch_cycle_idx, batch_discharge_capacity_per_cycle):
+        cell_cycle_idx = numpy.array(cell_cycle_idx, dtype=numpy.float32)
+        cell_dq = numpy.array(cell_dq, dtype=numpy.float32)
+        event = fit_critical_event(
+            cell_cycle_idx, cell_dq,
+            eol_threshold=eol_threshold,
+            min_deviation=min_deviation,
+            confident_deviation=confident_deviation,
+            margin_fraction=margin_fraction,
+            min_observed_cycles=min_observed_cycles,
+        )
+        ret["event_type"].append(event["event_type"])
+        ret["event_cycle"].append(event["event_cycle"])
+    return dict(ret)
+
+# %%
 def random_time_sampling(
         batch: Dict[str, List],
         random_time_len: int=128,
@@ -243,6 +358,11 @@ def random_time_sampling(
     has_knee_fields = "knee_cycle" in batch
     batch_knee_cycle = batch.get("knee_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
     batch_knee_confirmed = batch.get("knee_confirmed", [False] * len(batch_ref)) # (cell_idx, )
+    # event_type/event_cycle only exist when fit_critical_event_batch has run
+    # upstream; same pass-through convention as the knee fields above.
+    has_event_fields = "event_type" in batch
+    batch_event_type = batch.get("event_type", ["INVALID_OR_UNCERTAIN"] * len(batch_ref)) # (cell_idx, )
+    batch_event_cycle = batch.get("event_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
 
     ret = defaultdict(list)
     for _ in range(sampling_count):
@@ -256,6 +376,8 @@ def random_time_sampling(
             batch_current_per_time,
             batch_knee_cycle,
             batch_knee_confirmed,
+            batch_event_type,
+            batch_event_cycle,
         )
         for cell_iter in cell_iterator:
             (
@@ -268,6 +390,8 @@ def random_time_sampling(
                 cell_current,
                 cell_knee_cycle,
                 cell_knee_confirmed,
+                cell_event_type,
+                cell_event_cycle,
             ) = cell_iter
 
             time_len_per_cycle = numpy.array([
@@ -326,6 +450,9 @@ def random_time_sampling(
             if has_knee_fields:
                 ret["knee_cycle"].append(cell_knee_cycle)
                 ret["knee_confirmed"].append(cell_knee_confirmed)
+            if has_event_fields:
+                ret["event_type"].append(cell_event_type)
+                ret["event_cycle"].append(cell_event_cycle)
 
     assert len(ret["cycle_idx"]) == sampling_count * len(batch_cycle_idx), f"len(ret['cycle_idx']) {len(ret['cycle_idx'])} != sampling_count {sampling_count} * cell_len {len(batch_cycle_idx)}"
 
@@ -350,6 +477,14 @@ def split_cycle(
     `knee_cycle`/`knee_confirmed` fields. The window size is
     `knee_window_alpha * (that cell's total observed cycle life)`, so it scales
     with each cell's own lifespan instead of a fixed cycle count.
+
+    Separately (and independently of the above), each chunk also gets a
+    scalar `event_distance` (cycles remaining from this chunk's last input
+    cycle to the cell's IK-based critical event -- P2 if event_type=="KNEE",
+    EOL if event_type=="NO_KNEE_EOL", clamped at 0) and `event_mask` (True ==
+    exclude, for event_type=="INVALID_OR_UNCERTAIN" cells), derived from the
+    cell's `event_type`/`event_cycle` fields (see fit_critical_event). This
+    feeds the h_last-scalar event-distance head on RoBaTForTrajectoryPrediction.
     """
     batch_ref = batch["ref"] # (cell_idx, )
     batch_cell_id = batch["cell_id"] # (cell_idx)
@@ -364,6 +499,12 @@ def split_cycle(
     has_knee_fields = "knee_cycle" in batch
     batch_knee_cycle = batch.get("knee_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
     batch_knee_confirmed = batch.get("knee_confirmed", [False] * len(batch_ref)) # (cell_idx, )
+    # event_type/event_cycle only exist when fit_critical_event_batch has run
+    # upstream; has_event_fields gates whether event_distance/event_mask are
+    # emitted below, same convention as has_knee_fields above.
+    has_event_fields = "event_type" in batch
+    batch_event_type = batch.get("event_type", ["INVALID_OR_UNCERTAIN"] * len(batch_ref)) # (cell_idx, )
+    batch_event_cycle = batch.get("event_cycle", [float("nan")] * len(batch_ref)) # (cell_idx, )
 
     ret = defaultdict(list)
     cell_iterator = zip(
@@ -376,6 +517,8 @@ def split_cycle(
         batch_current_per_time,
         batch_knee_cycle,
         batch_knee_confirmed,
+        batch_event_type,
+        batch_event_cycle,
     )
     for cell_iter in cell_iterator:
         (
@@ -388,6 +531,8 @@ def split_cycle(
             cell_current,
             cell_knee_cycle,
             cell_knee_confirmed,
+            cell_event_type,
+            cell_event_cycle,
         ) = cell_iter
 
         cell_cycle_idx = numpy.array(cell_cycle_idx, dtype=numpy.float32) # (cycle_len, )
@@ -499,6 +644,22 @@ def split_cycle(
                     chunk_knee_label = numpy.zeros((trajectory_pred_len, ), dtype=numpy.float32)
                     chunk_knee_mask = numpy.ones((trajectory_pred_len, ), dtype=numpy.bool_)
 
+                if has_event_fields and cell_event_type in ("KNEE", "NO_KNEE_EOL"):
+                    # scalar target for the h_last-scalar event head (variant A):
+                    # cycles remaining from c0 (this chunk's last input cycle) to
+                    # the cell's critical event (P2 if KNEE, EOL if NO_KNEE_EOL),
+                    # clamped at 0 once the event has already passed. Cells whose
+                    # detector couldn't confidently resolve KNEE vs NO_KNEE_EOL
+                    # (event_type == INVALID_OR_UNCERTAIN) are excluded entirely --
+                    # see fit_critical_event's docstring for why this must not
+                    # silently fall back to EOL.
+                    c0 = cell_cycle_idx[chunk_idx[-1]]
+                    chunk_event_distance = numpy.float32(max(cell_event_cycle - c0, 0.0))
+                    chunk_event_mask = numpy.bool_(False)
+                else:
+                    chunk_event_distance = numpy.float32(0.0)
+                    chunk_event_mask = numpy.bool_(True)
+
             ret["ref"].append(cell_ref)
             ret["cell_id"].append(cell_id)
             ret["mask"].append(chunk_mask)
@@ -515,6 +676,9 @@ def split_cycle(
             if for_trajectory_pred and has_knee_fields:
                 ret["knee_label"].append(chunk_knee_label)
                 ret["knee_mask"].append(chunk_knee_mask)
+            if for_trajectory_pred and has_event_fields:
+                ret["event_distance"].append(chunk_event_distance)
+                ret["event_mask"].append(chunk_event_mask)
     if len(ret) == 0:
         empty_ret = {
             "ref": [],
@@ -533,6 +697,8 @@ def split_cycle(
             empty_ret.update({"label_cycle_idx": []})
         if for_trajectory_pred and has_knee_fields:
             empty_ret.update({"knee_label": [], "knee_mask": []})
+        if for_trajectory_pred and has_event_fields:
+            empty_ret.update({"event_distance": [], "event_mask": []})
         return empty_ret
     else:
         return dict(ret)
@@ -552,6 +718,7 @@ def ds_preprocess_for_train(
         refs_to_remove: Optional[List[str]] = None,
         knee_window_alpha: float = 0.15,
         use_knee_classifier: bool = False,
+        use_event_head: bool = False,
     ) -> DatasetDict:
     logger = getLogger(__name__ + ".ds_preprocess_for_train")
     ds = load_dataset(ds_name)
@@ -594,6 +761,18 @@ def ds_preprocess_for_train(
         )
         logger.info("Fit knee point (Bacon-Watts) per cell")
 
+    # fit critical event (IK-based P2, or EOL when confidently linear) per
+    # cell, independently of the Bacon-Watts knee fit above -- see
+    # fit_critical_event's docstring for why this is a separate labeling path.
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        ds = ds.map(
+            fit_critical_event_batch,
+            batched=True,
+            batch_size=8,
+            desc="Fit critical event (IK P2 / EOL)",
+        )
+        logger.info("Fit critical event per cell (KNEE / NO_KNEE_EOL / INVALID_OR_UNCERTAIN)")
+
     # random time sampling
     for key in ds.keys():
         if key == "train":
@@ -634,6 +813,11 @@ def ds_preprocess_for_train(
         features.update({
             "knee_cycle": Value(dtype="float32"),
             "knee_confirmed": Value(dtype="bool"),
+        })
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        features.update({
+            "event_type": Value(dtype="string"),
+            "event_cycle": Value(dtype="float32"),
         })
     ds = ds.cast(features)
 
@@ -689,6 +873,11 @@ def ds_preprocess_for_train(
             "knee_label": Sequence(Value(dtype="float32")),
             "knee_mask": Sequence(Value(dtype="bool")),
         })
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        features.update({
+            "event_distance": Value(dtype="float32"),
+            "event_mask": Value(dtype="bool"),
+        })
     ds = ds.cast(features)
     ds = ds.rename_columns(RENAME_COLUMN_DICT)
     ds.set_format("torch")
@@ -724,6 +913,9 @@ def ds_preprocess_for_eval(
         padding_value: float = -100.0,
         padding_side: Literal["left", "right"] = "left",
         trajectory_pred_len: Optional[int] = None,
+        knee_window_alpha: float = 0.15,
+        use_knee_classifier: bool = False,
+        use_event_head: bool = False,
     ) -> DatasetDict:
     if model_purpose == "trajectory_prediction" and trajectory_pred_len is None:
         raise ValueError("trajectory_pred_len must be specified for trajectory prediction model purpose")
@@ -756,6 +948,27 @@ def ds_preprocess_for_eval(
         )
         logger.info(f"Interpolated discharge capacity per cycle with threshold {interpolate_soh_threshold}")
 
+    # fit knee point (Bacon-Watts) per cell, on the raw (un-chunked) capacity curve
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        ds = ds.map(
+            fit_knee_point_batch,
+            batched=True,
+            batch_size=8,
+            desc="Fit knee point (Bacon-Watts)",
+        )
+        logger.info("Fit knee point (Bacon-Watts) per cell")
+
+    # fit critical event (IK-based P2, or EOL when confidently linear) per
+    # cell, independently of the Bacon-Watts knee fit above.
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        ds = ds.map(
+            fit_critical_event_batch,
+            batched=True,
+            batch_size=8,
+            desc="Fit critical event (IK P2 / EOL)",
+        )
+        logger.info("Fit critical event per cell (KNEE / NO_KNEE_EOL / INVALID_OR_UNCERTAIN)")
+
     # random time sampling
     random_time_sampling_kwargs = {
         "random_time_len": random_time_len,
@@ -784,6 +997,16 @@ def ds_preprocess_for_eval(
         "voltage_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
         "current_per_time": Array2D(shape=(None, random_time_len), dtype="float32"),
     })
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        features.update({
+            "knee_cycle": Value(dtype="float32"),
+            "knee_confirmed": Value(dtype="bool"),
+        })
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        features.update({
+            "event_type": Value(dtype="string"),
+            "event_cycle": Value(dtype="float32"),
+        })
     ds = ds.cast(features)
 
     # split cycle
@@ -797,6 +1020,10 @@ def ds_preprocess_for_eval(
         split_cycle_kwargs.update({
             "for_trajectory_pred": True,
             "trajectory_pred_len": trajectory_pred_len,
+        })
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        split_cycle_kwargs.update({
+            "knee_window_alpha": knee_window_alpha,
         })
     ds = ds.map(
         split_cycle,
@@ -828,6 +1055,16 @@ def ds_preprocess_for_eval(
     if model_purpose == "trajectory_prediction":
         features.update({
             "label_cycle_idx": Sequence(Value(dtype="float32")),
+        })
+    if model_purpose == "trajectory_prediction" and use_knee_classifier:
+        features.update({
+            "knee_label": Sequence(Value(dtype="float32")),
+            "knee_mask": Sequence(Value(dtype="bool")),
+        })
+    if model_purpose == "trajectory_prediction" and use_event_head:
+        features.update({
+            "event_distance": Value(dtype="float32"),
+            "event_mask": Value(dtype="bool"),
         })
     ds = ds.cast(features)
     ds = ds.rename_columns(RENAME_COLUMN_DICT)

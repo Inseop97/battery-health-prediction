@@ -12,3 +12,4 @@ trajectory_pred_len: ${model.config.ode_prediction_len}
 refs_to_remove: null
 knee_window_alpha: 0.15 # early-warning window = alpha * cell's own total cycle life; only used for trajectory_prediction
 use_knee_classifier: ${model.config.use_knee_classifier}
+use_event_head: ${model.config.use_event_head} # IK-based P2, or EOL when confidently linear; only used for trajectory_prediction

@@ -35,3 +35,8 @@ padding_side: "left"
 use_knee_classifier: false
 knee_pos_weight: null
 knee_loss_weight: 1.0
+
+# cycles-to-critical-event scalar regression head (variant A: h_last, bypasses
+# ODE; trajectory_prediction only)
+use_event_head: false
+event_loss_weight: 1.0
