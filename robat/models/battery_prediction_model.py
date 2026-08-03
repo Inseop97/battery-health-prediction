@@ -661,6 +661,14 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             time_level_rotary_attn_weights=output.time_level_rotary_attn_weights,
             cycle_level_rotary_attn_weights=output.cycle_level_rotary_attn_weights,
             knee_logit=knee_logit,
-            event_pred=event_pred,
+            # unsqueeze to (batch_size, 1): RoBaTTrainer.evaluation_step collects
+            # every RoBaTOutput field across eval batches with numpy.vstack, which
+            # assumes a (batch, feature) shape. A bare (batch_size,) 1D tensor
+            # vstacks fine only when every batch has the same size -- it breaks on
+            # the last, smaller eval batch (e.g. 15 vs 32), since vstack treats
+            # each 1D array as a full row instead of stacking along axis 0. The
+            # loss computation above uses the still-1D `event_pred`, unaffected by
+            # this reshape.
+            event_pred=event_pred.unsqueeze(-1) if event_pred is not None else None,
         )
 # %%
