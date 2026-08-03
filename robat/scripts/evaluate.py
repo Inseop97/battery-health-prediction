@@ -55,6 +55,7 @@ def get_eval_ds_kwargs(
         "trajectory_pred_len": model_config["ode_prediction_len"],
         "use_knee_classifier": model_config.get("use_knee_classifier", False),
         "knee_window_alpha": training_config["ds"].get("knee_window_alpha", 0.15),
+        "use_event_head": model_config.get("use_event_head", False),
     }
 
 # %%
@@ -284,6 +285,32 @@ def evaluate(
                         knee_valid = ~knee_mask
                         overall_label_and_pred[ref]["knee_prob"].append(knee_prob[knee_valid])
                         overall_label_and_pred[ref]["knee_label"].append(knee_label[knee_valid])
+                    if config.get("use_event_head", False) and pred.event_pred is not None:
+                        # event_pred is one scalar per chunk (h_last-scalar variant A) --
+                        # compare directly against the true cycles-to-event; since both
+                        # are measured from the same anchor cycle c0, |pred - true| in
+                        # cycles equals the error in the implied event cycle itself.
+                        event_pred = (
+                            pred.event_pred
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        event_distance = (
+                            data[:]["event_distance"]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        event_mask = (
+                            data[:]["event_mask"]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        event_valid = ~event_mask
+                        overall_label_and_pred[ref]["event_pred"].append(event_pred[event_valid])
+                        overall_label_and_pred[ref]["event_distance"].append(event_distance[event_valid])
                 overall_label_and_pred[ref]["pred_state_of_health"].append(pred_soh)
                 overall_label_and_pred[ref]["label_state_of_health"].append(label_soh)
                 progress_bar.update(1)
@@ -343,6 +370,18 @@ def evaluate(
                         "knee F1": f1_score(knee_label, knee_pred_binary, zero_division=0),
                         "knee PR-AUC": average_precision_score(knee_label, knee_prob),
                     })
+                if "event_pred" in ref_label_and_pred and len(ref_label_and_pred["event_pred"]) > 0:
+                    event_pred = ref_label_and_pred["event_pred"]
+                    event_distance = ref_label_and_pred["event_distance"]
+                    event_abs_err = numpy.abs(event_pred - event_distance)
+                    metrics[ref].update({
+                        "event distance MAE (cycles)": mean_absolute_error(event_distance, event_pred),
+                        "event distance RMSE (cycles)": root_mean_squared_error(event_distance, event_pred),
+                        "event tolerance acc (+/-3 cycles)": float((event_abs_err <= 3).mean()),
+                        "event tolerance acc (+/-5 cycles)": float((event_abs_err <= 5).mean()),
+                        "event tolerance acc (+/-10 cycles)": float((event_abs_err <= 10).mean()),
+                        "event valid samples": int(len(event_pred)),
+                    })
             overall_dq_rmse = root_mean_squared_error(
                 y_true=numpy.hstack([v["label_discharge_capacity"] for v in overall_label_and_pred.values()]),
                 y_pred=numpy.hstack([v["pred_discharge_capacity"] for v in overall_label_and_pred.values()])
@@ -385,6 +424,19 @@ def evaluate(
                         "knee recall": recall_score(overall_knee_label, overall_knee_pred_binary, zero_division=0),
                         "knee F1": f1_score(overall_knee_label, overall_knee_pred_binary, zero_division=0),
                         "knee PR-AUC": average_precision_score(overall_knee_label, overall_knee_prob),
+                    })
+            if all("event_pred" in v for v in overall_label_and_pred.values()):
+                overall_event_pred = numpy.hstack([v["event_pred"] for v in overall_label_and_pred.values()])
+                overall_event_distance = numpy.hstack([v["event_distance"] for v in overall_label_and_pred.values()])
+                if len(overall_event_pred) > 0:
+                    overall_event_abs_err = numpy.abs(overall_event_pred - overall_event_distance)
+                    metrics["overall"].update({
+                        "event distance MAE (cycles)": mean_absolute_error(overall_event_distance, overall_event_pred),
+                        "event distance RMSE (cycles)": root_mean_squared_error(overall_event_distance, overall_event_pred),
+                        "event tolerance acc (+/-3 cycles)": float((overall_event_abs_err <= 3).mean()),
+                        "event tolerance acc (+/-5 cycles)": float((overall_event_abs_err <= 5).mean()),
+                        "event tolerance acc (+/-10 cycles)": float((overall_event_abs_err <= 10).mean()),
+                        "event valid samples": int(len(overall_event_pred)),
                     })
 
             with open(metric_filepath, "w") as f:
