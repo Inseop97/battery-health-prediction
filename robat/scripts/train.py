@@ -74,8 +74,12 @@ def compute_knee_pos_weight(
     """
     # dataset[column] returns a lazy `Column` object on recent `datasets`
     # versions; dataset[:][column] forces materialization into a real tensor.
-    labels = dataset[:][label_column] # (num_samples, ode_prediction_len)
-    mask = dataset[:][mask_column] # (num_samples, ode_prediction_len), True == excluded
+    # Narrow to just the two columns needed first -- otherwise dataset[:]
+    # would materialize every column (including the large time/voltage/
+    # current arrays) into memory just to read these two small ones.
+    subset = dataset.select_columns([label_column, mask_column])
+    labels = subset[:][label_column] # (num_samples, ode_prediction_len)
+    mask = subset[:][mask_column] # (num_samples, ode_prediction_len), True == excluded
     valid = ~mask
     total_pos = (labels[valid] == 1).sum().item()
     total_neg = valid.sum().item() - total_pos
@@ -100,7 +104,10 @@ def build_knee_oversampled_dataloader(
     select_columns = list(model_kwargs & set(dataset.column_names))
     dataset = dataset.select_columns(select_columns)
 
-    labels = dataset[:][label_column] # (num_samples, ode_prediction_len)
+    # narrow to just label_column for this read -- dataset still keeps all
+    # select_columns for the DataLoader returned below, this is only to avoid
+    # materializing every model-input column (time/voltage/current) in memory
+    labels = dataset.select_columns([label_column])[:][label_column] # (num_samples, ode_prediction_len)
     contains_knee = (labels == 1).any(dim=1) # (num_samples, )
     pos_count = contains_knee.sum().item()
     neg_count = len(contains_knee) - pos_count

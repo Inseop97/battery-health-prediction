@@ -34,5 +34,6 @@ evaluation_results.csv
 # log checkpoints
 *.log
 log/
+log_new/
 *.tar
 wandb/

@@ -53,6 +53,8 @@ def get_eval_ds_kwargs(
         "padding_value": model_config["padding_value"],
         "padding_side": model_config["padding_side"],
         "trajectory_pred_len": model_config["ode_prediction_len"],
+        "use_knee_classifier": model_config.get("use_knee_classifier", False),
+        "knee_window_alpha": training_config["ds"].get("knee_window_alpha", 0.15),
     }
 
 # %%
@@ -102,6 +104,10 @@ def evaluate(
         root_mean_squared_error,
         mean_absolute_error,
         r2_score,
+        precision_score,
+        recall_score,
+        f1_score,
+        average_precision_score,
     )
 
     from datasets import DatasetDict
@@ -256,6 +262,28 @@ def evaluate(
                         pred_soh=pred_soh,
                     )
                     overall_label_and_pred[ref]["pred_eol_cycle"].append(pred_eol_cycle)
+                    if config.get("use_knee_classifier", False) and pred.knee_logit is not None:
+                        knee_prob = (
+                            torch.sigmoid(pred.knee_logit)
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        knee_label = (
+                            data[:]["knee_label"]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        knee_mask = (
+                            data[:]["knee_mask"]
+                            .detach()
+                            .cpu()
+                            .numpy()
+                        ).reshape(-1, )
+                        knee_valid = ~knee_mask
+                        overall_label_and_pred[ref]["knee_prob"].append(knee_prob[knee_valid])
+                        overall_label_and_pred[ref]["knee_label"].append(knee_label[knee_valid])
                 overall_label_and_pred[ref]["pred_state_of_health"].append(pred_soh)
                 overall_label_and_pred[ref]["label_state_of_health"].append(label_soh)
                 progress_bar.update(1)
@@ -302,6 +330,19 @@ def evaluate(
                     "state_of_health MAE (%)": soh_mae * 100,
                     "state_of_health R2 (%)": soh_r2 * 100,
                 })
+                if "knee_prob" in ref_label_and_pred and len(ref_label_and_pred["knee_prob"]) > 0:
+                    # some refs (e.g. cells with no Bacon-Watts-confirmed knee)
+                    # can end up with zero valid cycles here, so skip those
+                    # instead of handing sklearn an empty array
+                    knee_prob = ref_label_and_pred["knee_prob"]
+                    knee_label = ref_label_and_pred["knee_label"]
+                    knee_pred_binary = (knee_prob >= 0.5).astype(int)
+                    metrics[ref].update({
+                        "knee precision": precision_score(knee_label, knee_pred_binary, zero_division=0),
+                        "knee recall": recall_score(knee_label, knee_pred_binary, zero_division=0),
+                        "knee F1": f1_score(knee_label, knee_pred_binary, zero_division=0),
+                        "knee PR-AUC": average_precision_score(knee_label, knee_prob),
+                    })
             overall_dq_rmse = root_mean_squared_error(
                 y_true=numpy.hstack([v["label_discharge_capacity"] for v in overall_label_and_pred.values()]),
                 y_pred=numpy.hstack([v["pred_discharge_capacity"] for v in overall_label_and_pred.values()])
@@ -334,6 +375,17 @@ def evaluate(
                 "state_of_health MAE (%)": overall_soh_mae * 100,
                 "state_of_health R2 (%)": overall_soh_r2 * 100,
             }
+            if all("knee_prob" in v for v in overall_label_and_pred.values()):
+                overall_knee_prob = numpy.hstack([v["knee_prob"] for v in overall_label_and_pred.values()])
+                overall_knee_label = numpy.hstack([v["knee_label"] for v in overall_label_and_pred.values()])
+                if len(overall_knee_prob) > 0:
+                    overall_knee_pred_binary = (overall_knee_prob >= 0.5).astype(int)
+                    metrics["overall"].update({
+                        "knee precision": precision_score(overall_knee_label, overall_knee_pred_binary, zero_division=0),
+                        "knee recall": recall_score(overall_knee_label, overall_knee_pred_binary, zero_division=0),
+                        "knee F1": f1_score(overall_knee_label, overall_knee_pred_binary, zero_division=0),
+                        "knee PR-AUC": average_precision_score(overall_knee_label, overall_knee_prob),
+                    })
 
             with open(metric_filepath, "w") as f:
                 json.dump(metrics, f, indent=4)
