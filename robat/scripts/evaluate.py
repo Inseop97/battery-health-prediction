@@ -86,6 +86,39 @@ def find_eol_crossing_cycle(
         return None
     return float(cycle_idx[below_threshold[0]])
 
+# %%
+def compute_event_early_warning_metrics(
+        event_pred: numpy.ndarray,
+        event_distance: numpy.ndarray,
+        thresholds_cycles: List[int] = [10, 30, 50],
+    ) -> Dict[str, float]:
+    """
+    Reframes the event-distance regression as a binary "is the critical event
+    imminent (within K cycles)?" alert, evaluated at several K thresholds.
+    This is derived post-hoc from the same scalar the regression head already
+    outputs (no separate classification head): alert = event_pred <= K vs.
+    ground truth = event_distance <= K. Meant to isolate the head's near-term
+    early-warning behavior from its (much less reliable) far-horizon distance
+    estimate.
+    """
+    from sklearn.metrics import precision_score, recall_score, f1_score
+
+    metrics = {}
+    for k in thresholds_cycles:
+        true_alert = event_distance <= k
+        pred_alert = event_pred <= k
+        metrics[f"event early-warning precision (<= {k} cycles)"] = precision_score(
+            true_alert, pred_alert, zero_division=0
+        )
+        metrics[f"event early-warning recall (<= {k} cycles)"] = recall_score(
+            true_alert, pred_alert, zero_division=0
+        )
+        metrics[f"event early-warning F1 (<= {k} cycles)"] = f1_score(
+            true_alert, pred_alert, zero_division=0
+        )
+    return metrics
+
+# %%
 def evaluate(
         eval_root_dir: Path,
         ds_name: str="Inseop97/battery-health-prediction",
@@ -94,6 +127,7 @@ def evaluate(
         log_level: str="INFO",
         log_filename: str=None,
         eval_ds_column: Literal["validation", "test"]="test",
+        cpu_only: bool=False,
     ) -> pandas.DataFrame:
 
     # the below imports are imported later to accelerate the script loading time
@@ -166,7 +200,7 @@ def evaluate(
         logger.info(f"evalulation dataset prepared for {eval_key}")
 
     eval_df = defaultdict(list)
-    accelerator = Accelerator()
+    accelerator = Accelerator(cpu=cpu_only)
     for model_dir, model_ckpt in every_saved_models.items():
         config = json.load(open(model_ckpt / "config.json"))
         hydra_config = OmegaConf.load(model_dir.parents[0] / "config.yaml")
@@ -382,6 +416,9 @@ def evaluate(
                         "event tolerance acc (+/-10 cycles)": float((event_abs_err <= 10).mean()),
                         "event valid samples": int(len(event_pred)),
                     })
+                    metrics[ref].update(
+                        compute_event_early_warning_metrics(event_pred, event_distance)
+                    )
             overall_dq_rmse = root_mean_squared_error(
                 y_true=numpy.hstack([v["label_discharge_capacity"] for v in overall_label_and_pred.values()]),
                 y_pred=numpy.hstack([v["pred_discharge_capacity"] for v in overall_label_and_pred.values()])
@@ -438,6 +475,9 @@ def evaluate(
                         "event tolerance acc (+/-10 cycles)": float((overall_event_abs_err <= 10).mean()),
                         "event valid samples": int(len(overall_event_pred)),
                     })
+                    metrics["overall"].update(
+                        compute_event_early_warning_metrics(overall_event_pred, overall_event_distance)
+                    )
 
             with open(metric_filepath, "w") as f:
                 json.dump(metrics, f, indent=4)
@@ -509,6 +549,11 @@ def main() -> None:
         default=None,
         help="Name of the log file to save the evaluation logs. Default: evaluate.log.",
     )
+    parser.add_argument(
+        "--cpu_only",
+        action="store_true",
+        help="Force evaluation on CPU instead of the auto-detected accelerator (e.g. to work around a broken MPS backend on Mac). Default: False.",
+    )
     args = parser.parse_args()
     eval_root_dir = Path(args.eval_root_dir)
     ds_name = args.ds_name
@@ -529,6 +574,7 @@ def main() -> None:
         save_eval_df=save_eval_df,
         log_level=args.log_level.upper(),
         log_filename=log_filename,
+        cpu_only=args.cpu_only,
     )
 
 if __name__ == "__main__":

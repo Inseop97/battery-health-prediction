@@ -585,13 +585,21 @@ class RoBaTForTrajectoryPrediction(RoBaTPreTrainedModel):
             # cycles-to-critical-event is already predictable from the current
             # degradation-state representation alone, without unrolling future
             # ODE dynamics.
-            event_pred = self.event_regressor(x0).squeeze(-1) # (batch_size,)
+            # regressed and trained in log1p space -- event_distance is heavily
+            # right-skewed (most chunks are near their event, a few are
+            # hundreds of cycles away), which otherwise lets Smooth L1's
+            # saturating gradient for large residuals starve the far-distance
+            # samples of any real training signal. event_pred is expm1'd back
+            # to raw cycle units immediately so every downstream consumer
+            # (loss aside) keeps seeing plain cycle counts.
+            event_pred_log = self.event_regressor(x0).squeeze(-1) # (batch_size,)
+            event_pred = torch.expm1(event_pred_log)
             if event_distance is not None and event_mask is not None:
                 valid = ~event_mask
                 if valid.any():
                     event_loss = F.smooth_l1_loss(
-                        event_pred[valid],
-                        event_distance[valid].float(),
+                        event_pred_log[valid],
+                        torch.log1p(event_distance[valid].float()),
                     )
                 else:
                     event_loss = torch.zeros((), device=event_pred.device, dtype=event_pred.dtype)
